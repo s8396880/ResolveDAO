@@ -13,6 +13,9 @@
 (define-constant ERR_INSUFFICIENT_TIER (err u111))
 (define-constant ERR_APPEAL_RESOLVED (err u112))
 (define-constant ERR_INVALID_APPEAL_PERIOD (err u113))
+(define-constant ERR_PERFORMANCE_NOT_FOUND (err u114))
+(define-constant ERR_INSUFFICIENT_PERFORMANCE (err u115))
+(define-constant ERR_INVALID_PERIOD (err u116))
 
 (define-constant MIN_ARBITRATOR_STAKE u1000000)
 (define-constant DISPUTE_FEE u100000)
@@ -23,6 +26,9 @@
 (define-constant TIER_TWO_MIN_STAKE u5000000)
 (define-constant TIER_THREE_MIN_STAKE u10000000)
 (define-constant APPEAL_FEE_MULTIPLIER u2)
+(define-constant PERFORMANCE_TRACKING_WINDOW u1000)
+(define-constant MIN_PERFORMANCE_SCORE u7000)
+(define-constant CONSENSUS_WEIGHT_MULTIPLIER u2)
 
 (define-data-var next-dispute-id uint u1)
 (define-data-var total-arbitrators uint u0)
@@ -56,7 +62,10 @@
     correct-votes: uint,
     is-active: bool,
     joined-at: uint,
-    arbitrator-tier: uint
+    arbitrator-tier: uint,
+    last-vote-block: uint,
+    fast-response-count: uint,
+    consensus-votes: uint
   }
 )
 
@@ -101,6 +110,33 @@
   }
 )
 
+(define-map arbitrator-performance
+  { arbitrator: principal }
+  {
+    accuracy-score: uint,
+    response-time-score: uint,
+    consensus-score: uint,
+    overall-score: uint,
+    performance-period: uint,
+    disputes-in-period: uint,
+    last-updated: uint
+  }
+)
+
+(define-map performance-history
+  { arbitrator: principal, period: uint }
+  {
+    period-start: uint,
+    period-end: uint,
+    votes-cast: uint,
+    correct-decisions: uint,
+    fast-responses: uint,
+    consensus-alignments: uint,
+    avg-response-time: uint,
+    score-snapshot: uint
+  }
+)
+
 (define-public (register-arbitrator (stake-amount uint))
   (let (
     (current-balance (default-to u0 (get balance (map-get? user-balances { user: tx-sender }))))
@@ -122,7 +158,23 @@
         correct-votes: u0,
         is-active: true,
         joined-at: stacks-block-height,
-        arbitrator-tier: (get-arbitrator-tier stake-amount)
+        arbitrator-tier: (get-arbitrator-tier stake-amount),
+        last-vote-block: u0,
+        fast-response-count: u0,
+        consensus-votes: u0
+      }
+    )
+    
+    (map-set arbitrator-performance
+      { arbitrator: tx-sender }
+      {
+        accuracy-score: u5000,
+        response-time-score: u5000,
+        consensus-score: u5000,
+        overall-score: u5000,
+        performance-period: u0,
+        disputes-in-period: u0,
+        last-updated: stacks-block-height
       }
     )
     
@@ -226,14 +278,24 @@
         })
       )
       
-      (map-set arbitrators
-        { arbitrator: tx-sender }
-        (merge arbitrator-data {
-          total-votes: (+ (get total-votes arbitrator-data) u1)
-        })
+      (let (
+        (response-time (- stacks-block-height (get created-at dispute)))
+        (is-fast-response (<= response-time u24))
       )
-      
-      (ok true)
+        (map-set arbitrators
+          { arbitrator: tx-sender }
+          (merge arbitrator-data {
+            total-votes: (+ (get total-votes arbitrator-data) u1),
+            last-vote-block: stacks-block-height,
+            fast-response-count: (if is-fast-response 
+              (+ (get fast-response-count arbitrator-data) u1)
+              (get fast-response-count arbitrator-data)
+            )
+          })
+        )
+        (try! (update-arbitrator-performance tx-sender dispute-id))
+        (ok true)
+      )
     )
   )
 )
@@ -315,6 +377,156 @@
     )
     
     (var-set total-arbitrators (- (var-get total-arbitrators) u1))
+    (ok true)
+  )
+)
+
+(define-public (update-arbitrator-performance (arbitrator principal) (dispute-id uint))
+  (let (
+    (performance-data (default-to 
+      { 
+        accuracy-score: u5000, 
+        response-time-score: u5000, 
+        consensus-score: u5000, 
+        overall-score: u5000, 
+        performance-period: u0, 
+        disputes-in-period: u0, 
+        last-updated: stacks-block-height 
+      } 
+      (map-get? arbitrator-performance { arbitrator: arbitrator })
+    ))
+    (arbitrator-data (unwrap! (map-get? arbitrators { arbitrator: arbitrator }) ERR_NOT_AUTHORIZED))
+    (current-period (/ stacks-block-height PERFORMANCE_TRACKING_WINDOW))
+  )
+    (let (
+      (accuracy-score (calculate-accuracy-score arbitrator))
+      (response-score (calculate-response-time-score arbitrator))
+      (consensus-score (calculate-consensus-score arbitrator))
+    )
+      (let (
+        (new-overall-score (/ (+ (+ accuracy-score response-score) consensus-score) u3))
+      )
+        (map-set arbitrator-performance
+          { arbitrator: arbitrator }
+          {
+            accuracy-score: accuracy-score,
+            response-time-score: response-score,
+            consensus-score: consensus-score,
+            overall-score: new-overall-score,
+            performance-period: current-period,
+            disputes-in-period: (+ (get disputes-in-period performance-data) u1),
+            last-updated: stacks-block-height
+          }
+        )
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-private (calculate-accuracy-score (arbitrator principal))
+  (let (
+    (arbitrator-data (unwrap-panic (map-get? arbitrators { arbitrator: arbitrator })))
+    (total-votes (get total-votes arbitrator-data))
+    (correct-votes (get correct-votes arbitrator-data))
+  )
+    (if (> total-votes u0)
+      (let ((score (* (/ (* correct-votes u10000) total-votes) u1)))
+        (if (> score u10000) u10000 score)
+      )
+      u5000
+    )
+  )
+)
+
+(define-private (calculate-response-time-score (arbitrator principal))
+  (let (
+    (arbitrator-data (unwrap-panic (map-get? arbitrators { arbitrator: arbitrator })))
+    (total-votes (get total-votes arbitrator-data))
+    (fast-responses (get fast-response-count arbitrator-data))
+  )
+    (if (> total-votes u0)
+      (let ((score (* (/ (* fast-responses u10000) total-votes) u1)))
+        (if (> score u10000) u10000 score)
+      )
+      u5000
+    )
+  )
+)
+
+(define-private (calculate-consensus-score (arbitrator principal))
+  (let (
+    (arbitrator-data (unwrap-panic (map-get? arbitrators { arbitrator: arbitrator })))
+    (total-votes (get total-votes arbitrator-data))
+    (consensus-votes (get consensus-votes arbitrator-data))
+  )
+    (if (> total-votes u0)
+      (let ((score (* (/ (* consensus-votes u10000) total-votes) u1)))
+        (if (> score u10000) u10000 score)
+      )
+      u5000
+    )
+  )
+)
+
+(define-public (update-arbitrator-reputation-after-dispute (dispute-id uint))
+  (let (
+    (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) ERR_DISPUTE_NOT_FOUND))
+    (winning-side (get winner dispute))
+  )
+    (match winning-side
+      winner (let (
+        (plaintiff-vote-count (get votes-for-plaintiff dispute))
+        (defendant-vote-count (get votes-for-defendant dispute))
+        (winning-vote-count (if (is-eq winner (get plaintiff dispute)) plaintiff-vote-count defendant-vote-count))
+        (total-vote-count (+ plaintiff-vote-count defendant-vote-count))
+      )
+        (update-all-arbitrator-reputation dispute-id winner winning-vote-count total-vote-count)
+      )
+      (ok false)
+    )
+  )
+)
+
+(define-private (update-all-arbitrator-reputation (dispute-id uint) (winner principal) (winning-votes uint) (total-votes uint))
+  (ok true)
+)
+
+(define-public (qualify-arbitrator-by-performance (arbitrator principal) (required-tier uint))
+  (let (
+    (performance-data (unwrap! (map-get? arbitrator-performance { arbitrator: arbitrator }) ERR_PERFORMANCE_NOT_FOUND))
+    (arbitrator-data (unwrap! (map-get? arbitrators { arbitrator: arbitrator }) ERR_NOT_AUTHORIZED))
+    (overall-score (get overall-score performance-data))
+  )
+    (asserts! (get is-active arbitrator-data) ERR_NOT_AUTHORIZED)
+    (asserts! (>= overall-score MIN_PERFORMANCE_SCORE) ERR_INSUFFICIENT_PERFORMANCE)
+    (asserts! (>= (get arbitrator-tier arbitrator-data) required-tier) ERR_INSUFFICIENT_TIER)
+    (ok true)
+  )
+)
+
+(define-public (create-performance-snapshot (arbitrator principal))
+  (let (
+    (performance-data (unwrap! (map-get? arbitrator-performance { arbitrator: arbitrator }) ERR_PERFORMANCE_NOT_FOUND))
+    (arbitrator-data (unwrap! (map-get? arbitrators { arbitrator: arbitrator }) ERR_NOT_AUTHORIZED))
+    (current-period (/ stacks-block-height PERFORMANCE_TRACKING_WINDOW))
+  )
+    (map-set performance-history
+      { arbitrator: arbitrator, period: current-period }
+      {
+        period-start: (* current-period PERFORMANCE_TRACKING_WINDOW),
+        period-end: (+ (* current-period PERFORMANCE_TRACKING_WINDOW) PERFORMANCE_TRACKING_WINDOW),
+        votes-cast: (get total-votes arbitrator-data),
+        correct-decisions: (get correct-votes arbitrator-data),
+        fast-responses: (get fast-response-count arbitrator-data),
+        consensus-alignments: (get consensus-votes arbitrator-data),
+        avg-response-time: (if (> (get total-votes arbitrator-data) u0) 
+          (/ u24 u2) 
+          u0
+        ),
+        score-snapshot: (get overall-score performance-data)
+      }
+    )
     (ok true)
   )
 )
@@ -560,3 +772,52 @@
     false
   )
 )
+
+(define-read-only (get-arbitrator-performance (arbitrator principal))
+  (map-get? arbitrator-performance { arbitrator: arbitrator })
+)
+
+(define-read-only (get-performance-history (arbitrator principal) (period uint))
+  (map-get? performance-history { arbitrator: arbitrator, period: period })
+)
+
+(define-read-only (get-arbitrator-ranking (arbitrator principal))
+  (match (map-get? arbitrator-performance { arbitrator: arbitrator })
+    performance (let (
+      (overall-score (get overall-score performance))
+    )
+      (if (>= overall-score u9000)
+        "excellent"
+        (if (>= overall-score u7500)
+          "good"
+          (if (>= overall-score u5000)
+            "average"
+            "poor"
+          )
+        )
+      )
+    )
+    "unranked"
+  )
+)
+
+(define-read-only (is-qualified-arbitrator (arbitrator principal) (required-tier uint))
+  (match (map-get? arbitrator-performance { arbitrator: arbitrator })
+    performance (match (map-get? arbitrators { arbitrator: arbitrator })
+      arbitrator-data (and
+        (get is-active arbitrator-data)
+        (>= (get overall-score performance) MIN_PERFORMANCE_SCORE)
+        (>= (get arbitrator-tier arbitrator-data) required-tier)
+      )
+      false
+    )
+    false
+  )
+)
+
+(define-read-only (get-current-performance-period)
+  (/ stacks-block-height PERFORMANCE_TRACKING_WINDOW)
+)
+
+
+
