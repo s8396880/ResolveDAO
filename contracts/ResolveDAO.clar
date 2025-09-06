@@ -16,6 +16,11 @@
 (define-constant ERR_PERFORMANCE_NOT_FOUND (err u114))
 (define-constant ERR_INSUFFICIENT_PERFORMANCE (err u115))
 (define-constant ERR_INVALID_PERIOD (err u116))
+(define-constant ERR_MEDIATION_NOT_FOUND (err u117))
+(define-constant ERR_MEDIATION_EXISTS (err u118))
+(define-constant ERR_MEDIATION_ENDED (err u119))
+(define-constant ERR_NOT_MEDIATOR (err u120))
+(define-constant ERR_PARTIES_NOT_AGREED (err u121))
 
 (define-constant MIN_ARBITRATOR_STAKE u1000000)
 (define-constant DISPUTE_FEE u100000)
@@ -29,10 +34,13 @@
 (define-constant PERFORMANCE_TRACKING_WINDOW u1000)
 (define-constant MIN_PERFORMANCE_SCORE u7000)
 (define-constant CONSENSUS_WEIGHT_MULTIPLIER u2)
+(define-constant MEDIATION_FEE u50000)
+(define-constant MEDIATION_PERIOD u48)
 
 (define-data-var next-dispute-id uint u1)
 (define-data-var total-arbitrators uint u0)
 (define-data-var next-appeal-id uint u1)
+(define-data-var next-mediation-id uint u1)
 
 (define-map disputes
   { dispute-id: uint }
@@ -819,5 +827,227 @@
   (/ stacks-block-height PERFORMANCE_TRACKING_WINDOW)
 )
 
+;; Mediation System Maps
+(define-map mediation-sessions
+  { mediation-id: uint }
+  {
+    plaintiff: principal,
+    defendant: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    mediator: (optional principal),
+    status: (string-ascii 20),
+    created-at: uint,
+    expires-at: uint,
+    plaintiff-agreed: bool,
+    defendant-agreed: bool,
+    resolution: (optional (string-ascii 300))
+  }
+)
 
+(define-map mediator-stats
+  { mediator: principal }
+  {
+    total-mediations: uint,
+    successful-mediations: uint,
+    avg-resolution-time: uint,
+    specialization: (string-ascii 50)
+  }
+)
+
+;; Mediation System Functions
+(define-public (request-mediation
+  (defendant principal)
+  (title (string-ascii 100))
+  (description (string-ascii 500))
+)
+  (let (
+    (mediation-id (var-get next-mediation-id))
+    (current-balance (default-to u0 (get balance (map-get? user-balances { user: tx-sender }))))
+  )
+    (asserts! (>= current-balance MEDIATION_FEE) ERR_INSUFFICIENT_STAKE)
+    (asserts! (not (is-eq tx-sender defendant)) ERR_NOT_AUTHORIZED)
+    
+    (map-set user-balances
+      { user: tx-sender }
+      { balance: (- current-balance MEDIATION_FEE) }
+    )
+    
+    (map-set mediation-sessions
+      { mediation-id: mediation-id }
+      {
+        plaintiff: tx-sender,
+        defendant: defendant,
+        title: title,
+        description: description,
+        mediator: none,
+        status: "pending",
+        created-at: stacks-block-height,
+        expires-at: (+ stacks-block-height MEDIATION_PERIOD),
+        plaintiff-agreed: true,
+        defendant-agreed: false,
+        resolution: none
+      }
+    )
+    
+    (var-set next-mediation-id (+ mediation-id u1))
+    (ok mediation-id)
+  )
+)
+
+(define-public (accept-mediation (mediation-id uint))
+  (let (
+    (mediation (unwrap! (map-get? mediation-sessions { mediation-id: mediation-id }) ERR_MEDIATION_NOT_FOUND))
+  )
+    (asserts! (is-eq (get defendant mediation) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status mediation) "pending") ERR_INVALID_STATUS)
+    (asserts! (<= stacks-block-height (get expires-at mediation)) ERR_MEDIATION_ENDED)
+    
+    (map-set mediation-sessions
+      { mediation-id: mediation-id }
+      (merge mediation {
+        defendant-agreed: true,
+        status: "accepted"
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (assign-mediator (mediation-id uint))
+  (let (
+    (mediation (unwrap! (map-get? mediation-sessions { mediation-id: mediation-id }) ERR_MEDIATION_NOT_FOUND))
+    (arbitrator-data (unwrap! (map-get? arbitrators { arbitrator: tx-sender }) ERR_NOT_AUTHORIZED))
+  )
+    (asserts! (is-eq (get status mediation) "accepted") ERR_INVALID_STATUS)
+    (asserts! (get is-active arbitrator-data) ERR_NOT_AUTHORIZED)
+    (asserts! (>= (get arbitrator-tier arbitrator-data) u1) ERR_INSUFFICIENT_TIER)
+    (asserts! (<= stacks-block-height (get expires-at mediation)) ERR_MEDIATION_ENDED)
+    (asserts! (is-none (get mediator mediation)) ERR_NOT_AUTHORIZED)
+    
+    (map-set mediation-sessions
+      { mediation-id: mediation-id }
+      (merge mediation {
+        mediator: (some tx-sender),
+        status: "active"
+      })
+    )
+    
+    ;; Initialize mediator stats if not exist
+    (let (
+      (existing-stats (map-get? mediator-stats { mediator: tx-sender }))
+    )
+      (if (is-none existing-stats)
+        (map-set mediator-stats
+          { mediator: tx-sender }
+          {
+            total-mediations: u1,
+            successful-mediations: u0,
+            avg-resolution-time: u0,
+            specialization: "general"
+          }
+        )
+        (map-set mediator-stats
+          { mediator: tx-sender }
+          (merge (unwrap-panic existing-stats) {
+            total-mediations: (+ (get total-mediations (unwrap-panic existing-stats)) u1)
+          })
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (conclude-mediation (mediation-id uint) (resolution (string-ascii 300)) (successful bool))
+  (let (
+    (mediation (unwrap! (map-get? mediation-sessions { mediation-id: mediation-id }) ERR_MEDIATION_NOT_FOUND))
+    (mediator-principal (unwrap! (get mediator mediation) ERR_NOT_MEDIATOR))
+  )
+    (asserts! (is-eq mediator-principal tx-sender) ERR_NOT_MEDIATOR)
+    (asserts! (is-eq (get status mediation) "active") ERR_INVALID_STATUS)
+    (asserts! (<= stacks-block-height (get expires-at mediation)) ERR_MEDIATION_ENDED)
+    
+    (let (
+      (resolution-time (- stacks-block-height (get created-at mediation)))
+      (mediation-fee MEDIATION_FEE)
+      (mediator-payment (/ mediation-fee u2))
+      (refund-amount (/ mediation-fee u2))
+    )
+      (map-set mediation-sessions
+        { mediation-id: mediation-id }
+        (merge mediation {
+          status: (if successful "resolved" "failed"),
+          resolution: (some resolution)
+        })
+      )
+      
+      ;; Pay mediator
+      (let (
+        (mediator-balance (default-to u0 (get balance (map-get? user-balances { user: mediator-principal }))))
+      )
+        (map-set user-balances
+          { user: mediator-principal }
+          { balance: (+ mediator-balance mediator-payment) }
+        )
+      )
+      
+      ;; Refund partial fee to plaintiff
+      (let (
+        (plaintiff-balance (default-to u0 (get balance (map-get? user-balances { user: (get plaintiff mediation) }))))
+      )
+        (map-set user-balances
+          { user: (get plaintiff mediation) }
+          { balance: (+ plaintiff-balance refund-amount) }
+        )
+      )
+      
+      ;; Update mediator stats
+      (let (
+        (current-stats (unwrap-panic (map-get? mediator-stats { mediator: mediator-principal })))
+      )
+        (map-set mediator-stats
+          { mediator: mediator-principal }
+          (merge current-stats {
+            successful-mediations: (if successful 
+              (+ (get successful-mediations current-stats) u1)
+              (get successful-mediations current-stats)
+            ),
+            avg-resolution-time: (/ (+ (get avg-resolution-time current-stats) resolution-time) u2)
+          })
+        )
+      )
+      
+      (ok successful)
+    )
+  )
+)
+
+;; Read-only functions for mediation
+(define-read-only (get-mediation (mediation-id uint))
+  (map-get? mediation-sessions { mediation-id: mediation-id })
+)
+
+(define-read-only (get-mediator-stats (mediator principal))
+  (map-get? mediator-stats { mediator: mediator })
+)
+
+(define-read-only (get-next-mediation-id)
+  (var-get next-mediation-id)
+)
+
+(define-read-only (can-mediate (arbitrator principal))
+  (match (map-get? arbitrators { arbitrator: arbitrator })
+    arbitrator-data (and
+      (get is-active arbitrator-data)
+      (>= (get arbitrator-tier arbitrator-data) u1)
+      (>= (get overall-score 
+        (default-to { overall-score: u5000 } 
+          (map-get? arbitrator-performance { arbitrator: arbitrator })
+        )
+      ) u5000)
+    )
+    false
+  )
+)
 
